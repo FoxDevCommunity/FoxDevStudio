@@ -2465,6 +2465,14 @@ impl Parser {
             let (args, in_prog) = self.do_clauses()?;
             return Ok(Some(StmtKind::DoExpr { name, args, in_prog }));
         }
+        // `DO c:\tools\make_csv`, `DO ..\lib\setup`: a path without quotes is read the way
+        // DECLARE reads a library, and runs as the quoted form does (not measured against
+        // Visual FoxPro)
+        if self.path_ahead() {
+            let name = self.program_path()?;
+            let (args, in_prog) = self.do_clauses()?;
+            return Ok(Some(StmtKind::DoExpr { name, args, in_prog }));
+        }
         let name = self.file_name("program name")?;
         let (args, in_prog) = self.do_clauses()?;
         Ok(Some(StmtKind::Do { name, args, in_prog }))
@@ -6213,8 +6221,55 @@ impl Parser {
         if matches!(self.peek_kind(), TokKind::Ident(_)) && matches!(self.peek_at(1).kind, TokKind::LParen) {
             return self.expr();
         }
+        if self.path_ahead() {
+            return self.program_path();
+        }
         let name = self.file_name("program name")?;
         Ok(Expr::new(ExprKind::Str(name.upper.clone()), name.span))
+    }
+
+    /// True when the file name ahead is a path rather than a bare name: `c:\tools\run`,
+    /// `c:run`, `\lib\run`, `..\lib\run`, `\\server\share\run`. It is one run of tokens with
+    /// nothing between them, and it starts with a `\` or a `.` or has a `:`, `\` or `/` in it.
+    /// `run` and `run.prg` are not paths.
+    fn path_ahead(&mut self) -> bool {
+        match self.peek_kind() {
+            TokKind::Backslash | TokKind::Dot => return true,
+            TokKind::Ident(_) => {}
+            _ => return false,
+        }
+        let mut i = 0;
+        loop {
+            let end = self.peek_at(i).span.end;
+            let next = self.peek_at(i + 1);
+            if next.span.start != end {
+                return false;
+            }
+            match next.kind {
+                TokKind::Colon | TokKind::Backslash | TokKind::Slash => return true,
+                TokKind::Dot | TokKind::Ident(_) | TokKind::Num(..) => i += 1,
+                _ => return false,
+            }
+        }
+    }
+
+    /// The path `path_ahead` found, read with `library_name`: letters, digits, `_`, `.`, `\`,
+    /// `/` and `:`, with nothing between them. A word that cannot name a file is refused as no
+    /// program name at all, as it was before paths were read here: one that ends in `\`, `/`
+    /// or `:` (`c:\work\`, `c:`), one that is only dots, and one with a `:` anywhere but after
+    /// a drive letter (`prog:x`).
+    fn program_path(&mut self) -> PResult<Expr> {
+        let start = self.pos;
+        let span = self.peek().span;
+        let path = self.library_name();
+        let bytes = path.as_bytes();
+        let drive = bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let stray_colon = bytes.iter().enumerate().any(|(i, &b)| b == b':' && !(i == 1 && drive));
+        if stray_colon || path.ends_with(['\\', '/', ':']) || path.chars().all(|c| c == '.') {
+            self.pos = start;
+            return Err(self.expected("program name"));
+        }
+        Ok(Expr::new(ExprKind::Str(path), span))
     }
 
     /// `?` where a file name goes: Visual FoxPro asks for one, which is what GETFILE() does.
